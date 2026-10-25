@@ -40,7 +40,7 @@ Jab ye project complete hoga, tumhare GitHub repo me ye concrete deliverables ho
 ### 1.3 What You Will Learn (Technical Grounding)
 - **Deep Tensor Mastery**: `einsum`, tensor broadcasting, multidimensional slicing, contiguous memory layout (`.contiguous()`), aur view vs reshape mechanics.
 - **Autoregressive Mechanics**: Causal masking ka exact triangular matrix math, upper-triangular masking with $-\infty$, aur next-token probability distribution modeling.
-- **Inference Optimization**: O(N) vs O(N²) decode bottleneck aur KV-cache implementation ka real hardware impact.
+- **Inference Optimization**: Per-token decoding attention cost $O(T^2) \to O(T)$ aur KV-cache implementation ka real hardware impact.
 - **Devanagari NLP Edge-Cases**: Unicode normalization (NFC vs NFD), Devanagari nuktas, matras, virama (halant), and character vs byte representation subtleties.
 - **Full-Stack ML Deployment**: Model inference state management, SSE vs WebSocket trade-offs, and micro-frontend state synchronization.
 
@@ -52,17 +52,23 @@ Jab ye project complete hoga, tumhare GitHub repo me ye concrete deliverables ho
 Agar tum kisi interviewer ko bologe: *"Sir, maine HuggingFace pipeline se GPT fine-tune kiya"*, woh turant agle candidate par move kar jayega. Unhe pata hai ki wrapper chalana kisi bhi YouTube video se 2 ghante me seekha ja sakta hai.
 
 Lekin jab tum unke samne whiteboard par khade hokar bolte ho:
-> *"Maine Hindi ke Unicode nuances handle karne ke liye scratch se BPE tokenizer likha, decoder-only architecture me Pre-LayerNorm incorporate kiya taaki identity gradient highway maintain rahe, autoregressive decoding me O(N) step latency ke liye KV-cache build kiya aur uski parity `torch.allclose` se verify ki, aur end-to-end SSE streaming pipeline banayi"*
+> *"Maine Hindi ke Unicode nuances handle karne ke liye scratch se BPE tokenizer likha, decoder-only architecture me Pre-LayerNorm incorporate kiya taaki identity gradient highway maintain rahe, autoregressive decoding me per-token attention cost ko $O(T^2)$ se $O(T)$ reduce karne ke liye KV-cache build kiya aur uski parity `torch.allclose` se verify ki, aur end-to-end SSE streaming pipeline banayi"*
 
 ...Tab interviewer samajh jata hai ki tum computer science graduate ho jo fundamentally systems aur math samajhta hai, copy-paste coder nahi.
 
-#### The Dataset-Size vs Model-Size Rule of Thumb (Chinchilla Intuition)
-DeepMind ke Chinchilla paper (Hoffmann et al., 2022) ka compute-optimal rule of thumb simple hai:
+#### The Dataset-Size vs Model-Size Heuristic (Chinchilla Intuition)
+DeepMind ke Chinchilla paper (Hoffmann et al., 2022) me compute-optimal frontier explore kiya gaya tha jahan large LLMs ke liye rule of thumb tha:
 $$\text{Tokens} \approx 20 \times \text{Parameters}$$
 
-Ek 10M parameter model ko properly converge karane ke liye theoretical baseline ~200M tokens hoti hai. Lekin humare paas local CPU ya free T4 GPU aur 13 din ka budget hai. 
-- Agar tumhara cleaned Hindi dataset sirf **1MB se 5MB** (lagbhag 250,000 se 1.2M characters) ka hai, aur tumne **20M parameter** ka model instantiate kar diya, toh model 50 epochs ke baad poori training file ko verbatim memorize (overfit) kar lega. Validation loss skyrocket karegi aur validation perplexity explode ho jayegi.
-- **Model sizing strict rule**:
+*Important clarification*: Ye massive scale LLM pretraining compute budget ka empirical frontier tha, hamare chote student model ka koi universal law nahi hai. Lekin iska core intuition hamare liye critical hai: **Data volume ke proportion me hi parameter size rakhna chahiye.**
+
+- **Devanagari Byte Math**: UTF-8 encoding me har Devanagari character **3 bytes** leta hai. 
+  Isliye agar tumhara cleaned Hindi corpus **1MB se 5MB** ka hai:
+  $$1\text{ MB} \approx 1,000,000 \text{ bytes} \div 3 \approx \mathbf{3.3 \text{ lakh characters}}$$
+  $$5\text{ MB} \approx 5,000,000 \text{ bytes} \div 3 \approx \mathbf{16.7 \text{ lakh characters}}$$
+  *(Agar text me spaces aur ASCII punctuation mixed hain toh character count thoda zyada hoga, to be measured on your raw file).*
+- Agar tumhare paas sirf 1MB–2MB text (~3.3 lakh se 7 lakh characters) hai aur tumne **20M parameter** ka model instantiate kar diya, toh model 30-40 epochs me poori training file ko verbatim memorize (overfit) kar lega. Validation loss skyrocket karegi aur validation perplexity explode ho jayegi.
+- **Model sizing strict guideline**:
   - **Dataset < 2MB text**: Model size 1M se 2.5M parameters ke beech restrict karo (e.g., $d_{\text{model}}=192, \text{layers}=3, \text{heads}=3$).
   - **Dataset 5MB–20MB text**: Model size 5M se 10M parameters tak stretch kar sakte ho (e.g., $d_{\text{model}}=384, \text{layers}=6, \text{heads}=6$).
   - *Har ek throughput aur convergence speed ko hum "to be measured on your hardware" treat karenge.*
@@ -209,26 +215,37 @@ Yeh sequence diagram dikhata hai ki browser aur backend ke beech connection kabh
 
 ```mermaid
 flowchart TD
-    subgraph Without_KVCache ["Naive Generation: Quadratic O(T^2) Redundancy"]
+    subgraph Without_KVCache ["Naive Generation: Cubic Total Attention O(N^3)"]
         direction TB
-        N1["Step 1: Input (t1) -> Compute Q1, K1, V1 -> Generate t2"]
-        N2["Step 2: Input (t1, t2) -> Recompute Q1..2, K1..2, V1..2 -> Generate t3"]
-        N3["Step 3: Input (t1, t2, t3) -> Recompute Q1..3, K1..3, V1..3 -> Generate t4"]
+        N1["Step 1: Input (t1) -> Full Forward (T=1) -> Generate t2"]
+        N2["Step 2: Input (t1, t2) -> Full Forward (T=2) recomputes Q, K, V -> Generate t3"]
+        N3["Step 3: Input (t1, t2, t3) -> Full Forward (T=3) recomputes all tokens -> Generate t4"]
         N1 --> N2 --> N3
     end
 
-    subgraph With_KVCache ["KV-Cache Generation: Linear O(T) Compute Per Step"]
+    subgraph With_KVCache ["KV-Cache Generation: Quadratic Total Attention O(N^2)"]
         direction TB
-        K1["Step 1: Input (t1) -> Compute K1, V1 -> Store in Cache -> Generate t2"]
-        K2["Step 2: Input ONLY (t2) -> Compute Q2, K2, V2 -> Append K2, V2 to Cache -> Generate t3"]
-        K3["Step 3: Input ONLY (t3) -> Compute Q3, K3, V3 -> Append K3, V3 to Cache -> Generate t4"]
+        K1["Step 1: Input (t1) -> Compute & Cache K1, V1 -> Generate t2"]
+        K2["Step 2: Input ONLY (t2) -> Compute Q2, K2, V2 -> Append to Cache -> Generate t3"]
+        K3["Step 3: Input ONLY (t3) -> Compute Q3, K3, V3 -> Append to Cache -> Generate t4"]
         K1 --> K2 --> K3
     end
 ```
 
-#### Walkthrough & Comparison:
-- **Without KV-cache**: Har naye token ke liye poori sequence shuru se end tak dobara re-encode hoti hai. Token 50 generate karne ke liye tum token 1 se 49 ka self-attention dobara compute kar rahe ho! Compute complexity token generation ke doran $O(N^2)$ ho jati hai.
-- **With KV-cache**: Past tokens ke Key aur Value tensors GPU memory (RAM) me cached rehte hain. Current step me Query matrix sirf **1 token** ($T=1$) ke liye banti hai. Query ko cached $(K, V)$ se dot-product karke current token predict ho jata hai. Step complexity gir kar seedhe $O(1)$ (overall $O(N)$) ho jati hai.
+#### Walkthrough & Exact Mathematical Comparison:
+- **Without KV-cache (Naive)**: 
+  - Har naye token ke liye poori sequence shuru se end tak dobara process hoti hai.
+  - Step $t$ par Attention compute $O(t^2)$ hota hai aur Linear/MLP layers $O(t)$ compute leti hain.
+  - Total $N$ tokens generate karne ka cumulative attention cost: $\sum_{t=1}^N O(t^2) \approx \mathbf{O(N^3)}$ (cubic in generation length)!
+- **With KV-cache**: 
+  - Past tokens ke Key aur Value tensors GPU VRAM/RAM me cached rehte hain.
+  - Step $t$ par model sirf **1 naye token** ($x_t \in \mathbb{R}^{1 \times C}$) par linear projections aur MLP evaluate karta hai $\to \mathbf{O(1)}$ per step!
+  - Query vector $Q_{\text{new}} (1 \times d)$ ko cached $K_{\text{all}} (d \times t)$ se dot-product kiya jata hai $\to \mathbf{O(t)}$ per step!
+  - **The True Complexity Difference**:
+    - Per-token decoding attention cost: $\mathbf{O(T^2) \to O(T)}$.
+    - Per-token MLP/Linear projection cost: $\mathbf{O(T) \to O(1)}$.
+    - Total attention operations across generating $N$ tokens: $\sum_{t=1}^N O(t) \approx \mathbf{O(N^2)}$ (instead of cubic $O(N^3)$).
+  - *Wall-clock throughput speedup ($[X]\times$) will be measured on your RTX 4050 / CPU.*
 
 ---
 
@@ -366,6 +383,23 @@ Har din kaam khatam hone par `notes.md` me exact ye 5 lines record hongi:
 - Har phase ke aakhri din, tum apna likha hua code AI ko dikha kar ye prompt doge:
   > *"Act as an adversarial Principal ML Engineer. Review this PyTorch code snippet. Do not praise me. Point out every silent bug, memory leak, numerical instability, causality leak, or unidiomatic PyTorch pattern."*
 - AI jo flaws bataye, unhe samajh kar fix karoge aur `notes.md` me log karoge.
+
+---
+
+### 4.1 Plan Execution Tiers & The Slip Rule (Realistic 13–18 Day Budget)
+
+College, DSA, aur semester tests ke beech 13 din strict sprint me delay hona naturally possible hai. Isliye project ko 3 clear priority tiers me divide kiya gaya hai:
+
+- **Tier 1: The Core ML Engine (MUST-HAVE / Non-Negotiable)**
+  - *Days 1 to 6*: Clean data, Tokenizer, Batching, Causal Attention, Pre-LN Transformer Blocks, Training loop, overfit-one-batch test, best checkpoint.
+  - *Rule*: Agar ye solid nahi hai, toh aage badhna mana hai.
+- **Tier 2: The Research Depth & Optimization (SHOULD-HAVE)**
+  - *Days 7 to 10*: Sampling (Temp/Top-K), Scratch BPE with BPC evaluation, KV-Cache implementation + benchmark, scientific ablations.
+  - *Rule*: Yahi tier tumhare project ko generic tutorial copy se alag karke headline project banata hai.
+- **Tier 3: The Full-Stack Serving & UI (NICE-TO-HAVE / Packaging)**
+  - *Days 11 to 13*: FastAPI backend, React UI, cloud deployment.
+  - *The Slip Rule*: Agar Day 6 (optimizer debugging) ya Day 9 (KV-cache index alignment) par extra time lag jaye, toh timeline naturally **15 se 18 din** tak stretch ho sakti hai. 
+  - **Kya sacrifice karein?** Agar placement interview paas hai aur time kam bache, toh **React frontend cut kar do** aur FastAPI standard Swagger UI (`/docs`) ya terminal CLI demo serve karo. **DSA kabhi cut nahi hoga, aur KV-cache / Ablations kabhi cut nahi honge.** Robust PyTorch engineering with unit tests frontend se 10x zyada heavy hoti hai!
 
 ---
 
@@ -1149,9 +1183,15 @@ Character tokenizer ki limitations overcome karne ke liye scratch se **Byte-Pair
 2. **What It Is & Why Needed**:
    - Character-level: Sequence bohot lambi hoti hai ($T$ jaldi fill ho jata hai), context limited rehta hai.
    - Word-level: Vocabulary huge ho jati hai (500,000+ words), rare words OOV ban jate hain.
-   - **BPE (Subword)**: Best of both worlds. Raw text ko UTF-8 bytes me todte hain, aur iteratively sabse frequent adjacent byte pairs ko merge karke target vocabulary size (e.g. 512 ya 1024) tak build karte hain.
+   - **BPE (Subword)**: Best of both worlds. Iteratively sabse frequent adjacent pairs ko merge karke target vocabulary size tak build karte hain.
+   - **Devanagari UTF-8 Nuance (Crucial Architectural Choice)**:
+     - UTF-8 me har Devanagari character **3 bytes** leta hai (e.g. `'क'` = `\xe0\xa4\x95`).
+     - Agar tum pure **byte-level BPE** choti vocab (e.g. 512 ya 1024) ke sath train karoge, toh shuru ke ~300–600 merges sirf individual bytes ko jodkar wapas Devanagari base characters banane me kharch ho jayenge! Result: actual words ya subwords ke liye merge budget bachega hi nahi.
+     - **Two Valid Design Options**:
+       - *Option A (Byte-level with larger vocab)*: Vocab size ko **2048 se 4096** rakho taaki initial merges bytes se character banayein aur subsequent merges actual Hindi subwords build kar sakein.
+       - *Option B (Unicode Code-Point level BPE)*: Merges seedhe characters/code-points par run karo (initial vocab = ~120 unique Devanagari chars + matras). Har merge seedhe ek multi-character subword create karega.
 3. **The Math / Mechanism**:
-   1. Text ko sequence of bytes/integers me initialize karo: $S = [b_0, b_1, \dots, b_N]$.
+   1. Text ko sequence of base units (bytes ya code-points) me initialize karo: $S = [b_0, b_1, \dots, b_N]$.
    2. Adjacent pairs ki frequency count karo: $\text{Freq}((b_i, b_{i+1}))$.
    3. Sabse frequent pair identify karo: $p^* = \arg\max \text{Freq}(p)$.
    4. Ek naya token ID create karo: $\text{new\_id} = V_{\text{current}} + 1$.
@@ -1167,7 +1207,7 @@ Character tokenizer ki limitations overcome karne ke liye scratch se **Byte-Pair
    - New sequence: `['कक', 'क', 'ख', ' ', 'कक', 'ख']`.
    - Sequence length 8 se gir kar 6 ho gayi!
 5. **What Breaks Without It**:
-   Agar BPE me UTF-8 byte boundary correct handle na ho, toh multi-byte Hindi characters (jo 3 bytes per character lete hain) beech me se split ho sakte hain, resulting in invalid Unicode decoding errors (`UnicodeDecodeError: 'utf-8' codec can't decode`).
+   Agar byte-level BPE me UTF-8 byte boundary correct handle na ho, toh 3-byte Hindi characters beech me se split ho sakte hain, resulting in invalid Unicode decoding errors (`UnicodeDecodeError: 'utf-8' codec can't decode`).
 6. **Common Beginner Mistakes**:
    - BPE merge rules ko save na karna. Merges ko ek ordered dictionary/table me save karna zaroori hai, taaki naye inference text par exact same order me merges apply ho sakein!
 
@@ -1177,10 +1217,9 @@ Character tokenizer ki limitations overcome karne ke liye scratch se **Byte-Pair
 1. **Intuition**:
    Maano tumhare paas do compress karne wale software hain: Software A file ko 100 chunks me todta hai aur har chunk par 2.0 loss deta hai. Software B file ko 20 chunks me todta hai aur har chunk par 3.0 loss deta hai. Kon behtar hai? Tum raw loss compare nahi kar sakte kyunki chunk sizes alag hain! Hume ye dekhna hoga ki **original character per byte** kitna information spend hua.
 2. **What It Is & Why Needed**:
-   - Character tokenizer ka cross-entropy loss $\mathcal{L}_{\text{char}} \approx 1.8$ hota hai.
-   - BPE tokenizer ka cross-entropy loss $\mathcal{L}_{\text{BPE}} \approx 3.2$ hota hai.
+   - Character tokenizer ka cross-entropy loss $\mathcal{L}_{\text{char}}$ aur BPE ka $\mathcal{L}_{\text{BPE}}$ direct compare nahi ho sakte.
    - *Junior mistake*: "Sir, BPE model bekar perform kar raha hai kyunki loss 3.2 hai jabki char model ki loss 1.8 thi!"
-   - **TRUTH**: BPE ka loss isliye bada dikhta hai kyunki uska vocabulary size $V$ bada hai aur har token multiple characters represent kar raha hai. Fairness ke liye hume **Bits-Per-Character (BPC)** use karna padta hai!
+   - **TRUTH**: BPE ka raw loss isliye bada dikhta hai kyunki uska vocabulary size $V$ bada hai aur har token multiple characters represent kar raha hai. Fairness ke liye hume **Bits-Per-Character (BPC)** use karna padta hai!
 3. **The Math / Formulation**:
    Given a validation text with $N_{\text{chars}}$ characters:
    Jab BPE model use encode karta hai, toh $N_{\text{tokens}}$ tokens bante hain.
@@ -1188,13 +1227,16 @@ Character tokenizer ki limitations overcome karne ke liye scratch se **Byte-Pair
    $$\text{Total Bits} = \sum_{t=1}^{N_{\text{tokens}}} -\log_2 p(x_t | x_{<t}) = \frac{\mathcal{L}_{\text{natural}}}{\ln(2)} \times N_{\text{tokens}}$$
    Therefore, Bits-Per-Character is:
    $$\text{BPC} = \frac{\mathcal{L}_{\text{natural}} \times N_{\text{tokens}}}{N_{\text{chars}} \times \ln(2)}$$
-4. **Tiny Worked Numeric Example**:
-   Let text have $N_{\text{chars}} = 1000$ characters.
-   - **Char Model**: $N_{\text{tokens}} = 1000$. Loss $\mathcal{L} = 1.8$ nats.
+4. **Hypothetical Worked Numeric Example (Purely Illustrative Math)**:
+   > [!NOTE]
+   > **Important Reminder**: Niche diye gaye numbers ($\mathcal{L}=1.8$ vs $3.2$, $400$ tokens per $1000$ chars) **sirf formula samajhne ke liye hypothetical illustration hain**. Inhe apna project benchmark mat samajhna. Tumhara actual loss aur compression ratio training ke baad measure hoga!
+   
+   Let validation text have $N_{\text{chars}} = 1000$ characters:
+   - **Char Model**: $N_{\text{tokens}} = 1000$. Hypothetical loss $\mathcal{L} = 1.8$ nats.
      $$\text{BPC}_{\text{char}} = \frac{1.8 \times 1000}{1000 \times 0.69315} = \frac{1.8}{0.69315} \approx 2.597 \text{ bits/char}$$
-   - **BPE Model**: Merges ki wajah se $N_{\text{tokens}} = 400$ (compression ratio 2.5x). Loss $\mathcal{L} = 3.2$ nats.
+   - **BPE Model**: Merges ki wajah se $N_{\text{tokens}} = 400$ (compression ratio 2.5x). Hypothetical loss $\mathcal{L} = 3.2$ nats.
      $$\text{BPC}_{\text{BPE}} = \frac{3.2 \times 400}{1000 \times 0.69315} = \frac{1280}{693.15} \approx 1.846 \text{ bits/char}$$
-   - **Verdict**: BPE model ki raw loss badi thi (3.2 vs 1.8), lekin uska BPC drastically behtar hai (1.84 vs 2.59)! BPE model ne text ko zyada efficiently compress aur predict kiya!
+   - **Takeaway**: BPE model ki raw loss badi dikh sakti hai, lekin BPC lower aana efficiently compress karne ka proof hai.
 5. **What Breaks Without It**:
    Interview me agar tumne do alag tokenizers ke raw cross-entropy loss ko compare kiya, toh interviewer turant samajh jayega ki tumhe evaluation math ki foundational samajh nahi hai.
 6. **Common Beginner Mistakes**:
@@ -1205,54 +1247,75 @@ Character tokenizer ki limitations overcome karne ke liye scratch se **Byte-Pair
 #### Input/Output Tensor Shapes
 - BPE Encoder:
   - Input text: String of length $N_{\text{chars}}$
-  - Intermediate byte sequence: List of integers `[0-255]`
+  - Intermediate byte/codepoint sequence: List of integers
   - Output Token IDs: 1D Tensor of length $N_{\text{tokens}} \le N_{\text{chars}}$
 
 #### Sanity Check To Run
 ```python
-# Verify BPC Calculation Logic
+# Verify BPC Calculation Formula Logic (Dummy Math Test)
+import math
+
 def calculate_bpc(val_loss_nats, num_tokens, num_chars):
     return (val_loss_nats * num_tokens) / (num_chars * math.log(2))
 
-# Test: Char model vs BPE model comparison
-bpc_char = calculate_bpc(val_loss_nats=1.8, num_tokens=1000, num_chars=1000)
-bpc_bpe  = calculate_bpc(val_loss_nats=3.2, num_tokens=400,  num_chars=1000)
-print(f"Char BPC: {bpc_char:.3f} | BPE BPC: {bpc_bpe:.3f}")
-assert bpc_bpe < bpc_char, "BPE should achieve lower BPC on compressed representations!"
+# Test formula execution with dummy illustrative values
+bpc_dummy_char = calculate_bpc(val_loss_nats=1.8, num_tokens=1000, num_chars=1000)
+bpc_dummy_bpe  = calculate_bpc(val_loss_nats=3.2, num_tokens=400,  num_chars=1000)
+print(f"Sanity Test: Dummy Char BPC={bpc_dummy_char:.3f} | Dummy BPE BPC={bpc_dummy_bpe:.3f}")
+
+# CRITICAL EXPERIMENTAL REALITY:
+# Apne actual evaluation runner me `assert bpc_bpe < bpc_char` hardcode MAT karna!
+# Chhote dataset (< 2MB) par ya limited model capacity me, BPE model ka BPC character baseline 
+# se behtar na bhi aaye (kyunki larger vocab par model undertrained reh sakta hai).
+# Dono outcomes (BPE wins OR Char wins) valid empirical findings hain. Record whatever you measure:
+# if bpc_bpe < bpc_char:
+#     print(f"BPE compression advantage: {((bpc_char - bpc_bpe)/bpc_char)*100:.1f}%")
+# else:
+#     print(f"Finding: Character baseline outperforms BPE by {((bpc_bpe - bpc_char)/bpc_char)*100:.1f}% on this data scale.")
 ```
 
 #### Explain-Test Questions (Daily Gatekeeper)
 1. **Question**: Byte-Pair Encoding (BPE) algorithm me iterative pair merging kaise kaam karta hai aur stopping criterion kya hota hai?
-   - *Model Answer*: BPE text ko base characters ya raw bytes se shuru karta hai. Har step par poore corpus me sabse frequently occurring adjacent token pair $(p_1, p_2)$ ko count karta hai aur use ek naye vocabulary token ID me merge kar deta hai. Ye process tab tak repeat hoti hai jab tak predetermined target vocabulary size (e.g. 1000 tokens) achieve na ho jaye ya maximum merges exhaust na ho jayein.
+   - *Model Answer*: BPE text ko base characters ya raw bytes se shuru karta hai. Har step par poore corpus me sabse frequently occurring adjacent token pair $(p_1, p_2)$ ko count karta hai aur use ek naye vocabulary token ID me merge kar deta hai. Ye process tab tak repeat hoti hai jab tak predetermined target vocabulary size (e.g. 1000 ya 2048 tokens) achieve na ho jaye ya maximum merges exhaust na ho jayein.
 2. **Question**: Do alag tokenizers (jaise Character-level aur BPE) ke models ki performance compare karte waqt direct cross-entropy loss kyu use nahi ki ja sakti?
    - *Model Answer*: Cross-entropy loss per-token calculate hoti hai: $-\log p(\text{token})$. Kyunki BPE ek single token me multiple characters pack karta hai, isliye uski sequence choti hoti hai aur per-token entropy naturally high hoti hai. Dono models ko fair ground par compare karne ke liye total loss ko original character count par normalize karke Bits-Per-Character (BPC) nikalna mandatory hota hai.
 3. **Question**: Devanagari script ke liye byte-level BPE implement karte waqt UTF-8 encoding ka dhyan rakhna kyu zaroori hai?
-   - *Model Answer*: Standard ASCII characters 1 byte lete hain, jabki Devanagari Unicode code points UTF-8 me 3 bytes consume karte hain. Agar byte-level BPE me token merges valid UTF-8 boundary sequence par terminate nahi hote, toh intermediate decoded tokens par invalid byte sequences ban sakti hain jo decoding ke waqt `UnicodeDecodeError` throw karengi.
+   - *Model Answer*: Standard ASCII characters 1 byte lete hain, jabki Devanagari Unicode code points UTF-8 me 3 bytes consume karte hain. Agar byte-level BPE me token merges valid UTF-8 boundary sequence par terminate nahi hote, toh intermediate decoded tokens par invalid byte sequences ban sakti hain jo decoding ke waqt `UnicodeDecodeError` throw karengi. Sath hi small vocab (512–1024) me initial merges sirf characters rebuild karne me spend ho jate hain, isliye ya toh vocab 2048–4096 chahiye ya code-point BPE use karna padta hai.
 
 #### Expected Output at End of Day
 - Scratch `bpe.py` script able to train on Hindi text and produce `merges.pkl` and `vocab.json`.
-- Demonstrated token sequence compression (e.g., 1000 Hindi characters compressing into ~350–450 subwords).
-- Side-by-side table in `notes.md` comparing Char vs BPE on Raw Loss vs BPC.
+- Demonstrated token sequence compression (measured compression ratio `[X.Xx]` based on your corpus and chosen vocab size).
+- Side-by-side table in `notes.md` comparing Char vs BPE on Raw Loss vs BPC with honest measured findings.
 
 ---
 
 ### DAY 9: The KV-Cache & Inference Optimization
 
 #### Today's Goal
-Autoregressive generation ke $O(T^2)$ computational bottleneck ko eliminate karne ke liye **Key-Value Cache (KV-Cache)** implement karna, benchmark run karke tokens/sec speedup measure karna, aur `torch.allclose` se verify karna ki cached generation non-cached generation ke exactly mathematically equivalent hai.
+Autoregressive decoding ke per-token attention bottleneck ($O(T^2) \to O(T)$) ko eliminate karne ke liye **Key-Value Cache (KV-Cache)** implement karna, benchmark run karke tokens/sec throughput speedup measure karna, context window overflow handle karna, aur `torch.allclose` se verify karna ki cached generation non-cached generation ke mathematically equivalent hai.
 
 ---
 
 #### Concepts Needed (Detailed Breakdown)
 
-#### Concept 1: Key-Value Cache Internal Mechanics
+#### Concept 1: Key-Value Cache Internal Mechanics & Real Complexity
 1. **Intuition**:
    Socho tum ek kitab padh kar summary likh rahe ho. Jab tum Page 50 par pahunchte ho, toh kya tum summary ka agla word likhne ke liye Page 1 se 49 dobara padhte ho? Bilkul nahi! Tumne pichhle 49 pages ke notes (Keys aur Values) apni diary me likhe hue hain. Tum sirf Page 50 ke naye word ka Query banate ho aur diary se match karke agla word likh dete ho. Naive GPT generation bina diary ke kaam karta hai; KV-cache wahi diary hai!
-2. **What It Is & Why Needed**:
-   Autoregressive generation me ek step me sirf **ek** naya token add hota hai. Causal mask ki wajah se past tokens ke Key aur Value vectors kabhi change nahi hote.
-   - **Without Cache**: Step $t$ par input length $t$ hoti hai. Model $Q, K, V$ for all $t$ tokens recompute karta hai. Total operations for generating $N$ tokens:
-     $$\sum_{t=1}^N O(t) = O(N^2) \quad \text{(Quadratic slowdown!)}$$
-   - **With Cache**: Step $t$ par input length sirf **1** hoti hai ($x_t$). Model sirf $Q_t, K_t, V_t$ compute karta hai. $K_t, V_t$ ko past stored cache me append karta hai. Attention sirf 1 Query aur all past Keys ke beech compute hoti hai. Step complexity drops to $O(t)$, overall time drops to linear $O(N)$!
+2. **What It Is & The Rigorous Complexity Math**:
+   Autoregressive generation me har step par sirf **ek** naya token add hota hai. Causal mask ki wajah se past tokens ke Key aur Value vectors kabhi change nahi hote.
+   - **Without Cache (Naive Generation)**:
+     - Step $t$ par input length $t$ hoti hai. Model $Q, K, V$ linear projections all $t$ tokens ke liye recompute karta hai $\to O(t)$ per step. Cumulative linear cost across $N$ tokens: $\sum_{t=1}^N O(t) \approx \mathbf{O(N^2)}$.
+     - Step $t$ par full attention matrix multiply $Q(t \times d) @ K^T(d \times t)$ compute hota hai $\to O(t^2)$ per step. Cumulative attention cost across $N$ tokens: $\sum_{t=1}^N O(t^2) \approx \mathbf{O(N^3)}$ (cubic in generation sequence length)!
+   - **With KV-Cache**:
+     - Step $t$ par input length sirf **1** hoti hai ($x_t \in \mathbb{R}^{1 \times C}$).
+     - Linear projections sirf 1 naye token ke liye compute hote hain $\to O(1)$ per step. Cumulative linear cost across $N$ tokens: $\sum_{t=1}^N O(1) = \mathbf{O(N)}$.
+     - Attention dot product me sirf 1 Query vector $Q_{\text{new}}(1 \times d)$ ko cached Keys $K_{\text{all}}(t \times d)$ se multiply kiya jata hai $\to \mathbf{O(t)}$ per step!
+     - Cumulative attention cost across $N$ tokens: $\sum_{t=1}^N O(t) \approx \mathbf{O(N^2)}$ (quadratic, NOT linear!).
+   - **Crucial Interview Reality Check**:
+     - **Per-token decoding attention cost**: Drops from $\mathbf{O(T^2)}$ to $\mathbf{O(T)}$.
+     - **Per-token MLP / Linear projection cost**: Drops from $\mathbf{O(T)}$ to $\mathbf{O(1)}$.
+     - **Total cumulative attention across generation**: Drops from cubic $\mathbf{O(N^3)}$ to quadratic $\mathbf{O(N^2)}$.
+     - **Overall generation linear nahi hoti!** Attention at step $t$ must attend to all $t$ past keys, so sum of integers $\sum_{t=1}^N t$ is inherently $O(N^2)$. Saying "generation becomes $O(N)$" in an interview is an immediate red flag!
 3. **The Math / Formulation & Tensor Shapes**:
    Inside each `CausalSelfAttention` block:
    - Prefill phase (First prompt step of length $T_p$):
@@ -1294,6 +1357,20 @@ Autoregressive generation ke $O(T^2)$ computational bottleneck ko eliminate karn
 
 ---
 
+#### Concept 3: Context Window Overflow & Positional Embeddings
+1. **The Problem with Learned Embeddings**:
+   AksharGPT me learned positional embeddings `wpe = nn.Embedding(block_size, n_embd)` use hoti hain. Agar prompt length + generated tokens sequence `block_size` $T$ ko exceed kar jaye, toh step index $t \ge \text{block\_size}$ lookup karte waqt PyTorch crash ho jayega:
+   `IndexError: index out of range in self`
+2. **How to Handle In Code**:
+   - **Boundary Enforcement**: Generation shuru hone se pehle check karo:
+     `max_allowed_new_tokens = block_size - prompt_length`
+     Agar user `max_tokens` zyada mange, use clamp kar do aur warning log karo.
+   - **Sliding Window Fallback (Advanced)**: Agar long-form text chahiye, toh sequence aur KV-cache ko trim karna padega:
+     `x = x[:, -block_size:]` aur `cache = (K[:, :, -block_size:, :], V[:, :, -block_size:, :])`.
+     Lekin dhyan rahe: learned positional embeddings absolute hoti hain, isliye window slide karne par early tokens ke absolute positions shift hone se coherence deteriorate ho sakti hai (which is why modern architectures use RoPE).
+
+---
+
 #### Input/Output Tensor Shapes
 - Non-Cached Step: Input `(B, t)` $\to$ Logits `(B, t, V)`
 - Cached Step: Input `(B, 1)` + Cache `(B, n_h, t-1, d_k)` $\to$ Logits `(B, 1, V)` + Updated Cache `(B, n_h, t, d_k)`
@@ -1316,8 +1393,8 @@ print("KV-Cache verification passed! Outputs are mathematically equivalent.")
 ```
 
 #### Explain-Test Questions (Daily Gatekeeper)
-1. **Question**: KV-cache generation ke waqt computational complexity ko $O(N^2)$ se $O(N)$ me kaise reduce karta hai?
-   - *Model Answer*: Naive generation me har naye token par pichhle saare tokens ke $Q, K, V$ recompute hote hain, jisse step $t$ par $O(t)$ operations lagte hain aur total complexity $\sum_{t=1}^N t = O(N^2)$ ho jati hai. KV-cache pichhle tokens ke $K$ aur $V$ tensors ko memory me retain karta hai; har naye step par sirf current token ($1 \times C$) ka $Q, K, V$ compute hota hai, jisse per-step attention time $O(t)$ matrix-vector product ban jata hai aur overall complexity $O(N)$ ho jati hai.
+1. **Question**: KV-cache autoregressive generation ke computational cost ko kaise optimize karta hai aur iski exact theoretical time complexity kya hoti hai?
+   - *Model Answer*: Naive generation me har step $t$ par poori prefix sequence ke liye $Q, K, V$ recompute hote hain: per-step linear projection $O(t \cdot C)$ aur per-step attention $O(t^2 \cdot C)$. Total generation me cumulative attention cost $\sum_{t=1}^N O(t^2) \approx O(N^3)$ aur linear cost $O(N^2)$ hoti hai. KV-cache pichhle tokens ke $K$ aur $V$ retain karta hai: step $t$ par sirf 1 naye token ka projection $O(1 \cdot C)$ hota hai, aur single Query $(1 \times d)$ ka cached Keys $(t \times d)$ ke sath dot product $O(t \cdot C)$ hota hai. Is tarah per-token decoding attention cost $O(T^2)$ se $O(T)$ me drop hoti hai, linear cost $O(T)$ se $O(1)$ me drop hoti hai, aur total cumulative generation attention $O(N^3)$ se $O(N^2)$ me reduce hoti hai (overall linear $O(N)$ nahi hoti kyunki attention sum $\sum t$ quadratic rehta hai).
 2. **Question**: KV-cache me Query vectors ko cache kyu nahi kiya jata?
    - *Model Answer*: Attention mechanism me past tokens ko future tokens ko attend karne ki zaroorat nahi hoti (causal mask). Current step par sirf naya token past tokens se information pull karta hai, isliye sirf current time-step ka Query vector $Q_{\text{new}}$ chahiye hota hai. Past queries future me kabhi reuse nahi hoti.
 3. **Question**: Do floating-point model implementations ko compare karte waqt `assert (a == b).all()` kyu fail ho sakta hai jabki `torch.allclose(a, b)` pass ho jata hai?
@@ -1591,7 +1668,7 @@ Model aur backend ko cloud par deploy karna (Hugging Face Spaces / Render free-t
 Interviewer ke samne project ko 5 structured segments me present karna:
 1. **The Hook (30 sec)**: Problem kya thi aur scratch se kyu banaya.
 2. **The Architecture (90 sec)**: Model specs (Pre-LN, heads, dimensions, parameter formula).
-3. **The Engineering Edge (90 sec)**: BPE from scratch, KV-cache optimization ($O(N^2) \to O(N)$), aur numerical verification.
+3. **The Engineering Edge (90 sec)**: BPE from scratch, KV-cache decoding optimization (per-token $O(T^2) \to O(T)$), aur numerical verification.
 4. **The Empirical Results (60 sec)**: BPC vs Loss, ablation findings.
 5. **The Serving Infrastructure (30 sec)**: FastAPI SSE + React streaming integration.
 
@@ -1790,16 +1867,16 @@ Is section me hum har ek architectural component ko scientifically analyze karen
 
 ---
 
-### 7.9 Dataset Choices (Public Domain Hindi vs Web Scrapes)
+### 7.9 Dataset Choices (Public Domain Literature vs CC BY-SA vs Web Scrapes)
 
 | Option | How It Works | Pros | Cons | Why Chosen / Not Chosen Here |
 | :--- | :--- | :--- | :--- | :--- |
-| **Public Domain Literature (Premchand, Kabir, Wikisource)** | Cleaned classical Hindi text, public domain literary works. | 100% legally clean; rich grammatical structure; high literary depth; zero copyright risk. | Modern colloquial slang aur English code-mixing (Hinglish) missing hota hai. | **CHOSEN**. Academic aur ethical placement project ke liye strictly non-copyrighted public text mandatory hai. |
-| **Raw Web Scrapes / Wikipedia Dump** | Wikipedia dumps aur open web crawled text. | Huge volume (GBs of text). | Heavy boilerplate, HTML tags, English URLs, reference citations `[1]`, broken formatting. | **CHOSEN (Filtered subset)** for vocabulary richness after strict cleaning. |
-| **Bollywood Song Lyrics** | Popular Hindi music lyrics scraped from web. | High rhyme patterns; engaging for casual demos. | **STRICTLY PROHIBITED**. Massive copyright violation; recruiters immediately red-flag copyrighted text in public repos. | **REJECTED**. Legal and placement ethics violation. |
+| **Classical Literature (Premchand, Kabir, Tulsidas)** | Indian Copyright Act ke under author death ke 60 years baad works Public Domain me enter karte hain (Premchand d. 1936). | 100% legally Public Domain; zero copyright liability; rich literary syntax; high cultural value. | Historical/classical vocabulary; modern colloquial words nahi hote. | **CHOSEN (Primary Core)**. Purest legal and ethical ground for training models. |
+| **Hindi Wikisource & Wikipedia Dumps** | Wikisource classical texts & Hindi Wikipedia articles under **CC BY-SA 4.0** license. | Large open corpus; diverse modern topics; completely open for reuse with proper attribution. | Public Domain nahi hai (CC BY-SA attribution mandatory hai); citations `[1]`, markdown, aur boilerplate clean karna padta hai. | **CHOSEN (Secondary with Attribution)**. License verified & attributed in README. |
+| **Raw Web Scrapes / Song Lyrics** | Popular Bollywood lyrics, blogs, ya modern books scraped without permission. | Easy to scrape, catchy modern language. | **STRICTLY PROHIBITED**. Blatant copyright infringement. Recruiters and legal compliance red-flag this instantly. | **REJECTED**. Unethical and violates placement code of conduct. |
 
 > **Mentor's Plain-Language Defense**:  
-> *"Humne copyright-free classical Hindi literature (Munshi Premchand, Kabir, Tulsidas) aur Hindi Wikisource use kiya. Web scraping se song lyrics ya contemporary books dalna copyright violation hai aur campus placements me integrity par sawal khada karta hai. Public domain data ethical aur linguistically rich hai."*
+> *"Humne copyright compliance ko seriously liya: Munshi Premchand (d. 1936), Kabir aur Tulsidas ke works strictly Public Domain me hain (Indian Copyright Act ke 60-year post-mortem rule ke mutabiq). Additional text ke liye humne Hindi Wikisource/Wikipedia use kiya jo CC BY-SA 4.0 ke under open-access hai, aur repo README me explicit attribution provide kiya. Internet se random copyrighted lyrics ya contemporary novels scrape karna legal aur ethical violation hai jo placements me reject kara sakta hai."*
 
 ---
 
@@ -2199,7 +2276,7 @@ Placement technical rounds me interviewer transformer architecture ke har mathem
 - **Model Answer**: BatchNorm batch dimension ke across mean aur variance compute karta hai. NLP me sentences ki lengths variable hoti hain, batch size training aur inference me change ho sakti hai, aur sequence padding statistics ko skew kar deti hai. LayerNorm har sample ke individual channel dimension ($C$) par independently normalize karta hai, batch size se completely independent rehta hai, aur inference me zero state-tracking overhead create karta hai.
 
 #### Q6: Autoregressive generation me Key-Value Cache (KV-Cache) kaise kaam karta hai aur iska time complexity impact kya hai?
-- **Model Answer**: Autoregressive decoding me token $t$ generate karne ke baad pichhle tokens ke Key aur Value vectors causal mask ki wajah se change nahi hote. Naive approach me har step par poora prefix recompute hota hai ($O(N^2)$ total compute). KV-cache past Keys aur Values ko memory me buffer karta hai; current step par model sirf single token ($1 \times C$) ka Query compute karta hai aur cached $K, V$ ke sath attention calculate karta hai. Isse step latency $O(t)$ matrix-vector product ban jati hai aur total compute quadratic se linear $O(N)$ me reduce ho jata hai.
+- **Model Answer**: Autoregressive decoding me token $t$ generate karne ke baad pichhle tokens ke Key aur Value vectors causal mask ki wajah se change nahi hote. Naive approach me har step par poora prefix recompute hota hai: step linear projection $O(t)$ aur step attention $O(t^2)$, jisse $N$ tokens ki generation me cumulative attention cost $\sum_{t=1}^N O(t^2) \approx O(N^3)$ ho jata hai. KV-cache past Keys aur Values ko memory me buffer karta hai; current step par model sirf single token ($1 \times C$) ka linear projection evaluate karta hai ($O(1)$) aur single Query ka cached Keys ke sath dot-product calculate karta hai ($O(t)$). Isse per-token decoding attention cost $O(T^2)$ se $O(T)$ me drop ho jati hai, linear cost $O(T)$ se $O(1)$ ho jati hai, aur cumulative generation attention $O(N^3)$ se $O(N^2)$ me reduce hoti hai. (Dhyan rahe: overall generation linear $O(N)$ nahi hoti kyunki attention sum $\sum_{t=1}^N t$ quadratic hi rehta hai).
 
 #### Q7: KV-cache me Query vectors ko cache kyu nahi kiya jata?
 - **Model Answer**: Self-attention me past tokens ko future tokens dekhne ki permission nahi hoti (causal constraint). Isliye token $t-5$ ka Query vector token $t$ predict karne me kabhi participate nahi karta. Har step par sirf current newly generated token past tokens se information pull karta hai, isliye hume sirf current Query chahiye hoti hai; past queries permanently discarded hoti hain.
@@ -2208,7 +2285,7 @@ Placement technical rounds me interviewer transformer architecture ke har mathem
 - **Model Answer**: IEEE 754 floating-point operations non-associative hote hain: $(a + b) + c \neq a + (b + c)$. KV-cache me matrix multiply ki tiling, memory slicing, aur memory strides batch forward pass se slightly different order me execute hote hain. Isse $10^{-6}$ ya $10^{-7}$ magnitude ke minor floating-point rounding discrepancies aate hain. Hum `torch.allclose(atol=1e-4)` se mathematical parity verify karte hain aur greedy decoding me check karte hain ki predicted token sequence 100% identical rahe.
 
 #### Q9: Model size aur dataset size ke beech Chinchilla scaling law ka intuition kya hai?
-- **Model Answer**: Chinchilla scaling laws (Hoffmann et al., 2022) state karte hain ki compute-optimal training ke liye tokens aur parameters ka ratio approximately $20:1$ hona chahiye. Agar dataset chhota hai (e.g. 2MB $\approx$ 500k tokens) aur hum 20M parameter model instantiate kar dein, toh model under-trained aur severely overfitted hoga (data ko verbatim memorize kar lega). Isliye AksharGPT ka parameter target humne dataset ke scale ke hisab se 1M se 8M parameters par constrain kiya hai.
+- **Model Answer**: DeepMind ke Chinchilla scaling laws (Hoffmann et al., 2022) me compute-optimal large-scale LLM pretraining ke liye token-to-parameter ratio approximately $20:1$ establish kiya gaya tha. Halanki ye massive scale ka empirical rule hai aur chote student model par rigid law nahi hai, iska core intuition critical hai: **Dataset ke scale ke proportion me hi parameter size hona chahiye.** Agar dataset chhota hai (e.g. 1MB–2MB $\approx$ 3.3L–7L characters $\approx$ 300k–600k tokens) aur hum 20M parameter model instantiate kar dein, toh model data ko verbatim memorize (overfit) kar lega. Isliye AksharGPT ka parameter target humne dataset ke scale ke hisab se 1M se 8M parameters par strictly constrain kiya hai.
 
 #### Q10: Perplexity ($PPL$) kya hai aur ye cross-entropy loss se kaise mathematically related hai?
 - **Model Answer**: Perplexity validation cross-entropy loss ka exponential hoti hai: $PPL = e^{\mathcal{L}_{\text{val}}}$. Intuitively, ye represent karti hai effective branching factor—yaani model next token predict karte waqt average kitne equally likely tokens me se randomly choose karne jitna confused hai. Low perplexity indicates sharp, confident, aur accurate next-token probability distributions.
@@ -2265,7 +2342,7 @@ Jab placement interview me interviewer bolta hai: *"Walk me through your best pr
 ```
 Minute 1: The Problem & The Non-Wrapper Mindset (Hook)
 Minute 2: Architecture & Devanagari Tokenizer Mechanics
-Minute 3: Inference Optimization (KV-Cache O(N^2) -> O(N))
+Minute 3: Inference Optimization (KV-Cache Per-Token O(T^2) -> O(T))
 Minute 4: Empirical Rigor & Ablation Findings
 Minute 5: Deployment, Testing & Engineering Maturity
 ```
@@ -2282,7 +2359,7 @@ Minute 5: Deployment, Testing & Engineering Maturity
 >
 > *For the tokenizer, I faced a unique linguistic challenge: Devanagari characters are complex grapheme clusters where base consonants, combining matras, and nuktas can be represented in multiple Unicode code points. I implemented **Unicode NFC normalization** to prevent vocabulary inflation, and then implemented **Byte-Pair Encoding (BPE)** from scratch directly on UTF-8 byte streams. To scientifically prove that BPE outperformed the character baseline, I derived and calculated **Bits-Per-Character (BPC)** rather than comparing raw cross-entropy, achieving **[BPC_score] bits/char**.*
 >
-> *On the systems side, I tackled the quadratic $O(N^2)$ inference latency bottleneck by implementing a **Key-Value Cache (KV-Cache)** from scratch in the attention heads. By storing past Key and Value projection tensors and calculating attention for only the single incoming Query token, I reduced per-step generation complexity to linear $O(N)$, achieving a **[Speedup]x latency speedup** from naive generation. I verified mathematical correctness using `torch.allclose` with a tolerance of $10^{-4}$ alongside greedy decoding parity.*
+> *On the systems side, I tackled the autoregressive inference latency bottleneck by implementing a **Key-Value Cache (KV-Cache)** from scratch in the attention blocks. By storing past Key and Value projection tensors and computing attention for only the single incoming Query token, I reduced per-token decoding attention cost from $\mathcal{O}(T^2)$ to $\mathcal{O}(T)$ (and linear projection cost from $\mathcal{O}(T)$ to $\mathcal{O}(1)$), bringing total generation attention complexity down from $\mathcal{O}(N^3)$ to $\mathcal{O}(N^2)$. This yielded a measured **[Speedup]x latency speedup** on my hardware compared to naive full-sequence recomputation. I verified mathematical correctness using `torch.allclose` with a tolerance of $10^{-4}$ alongside greedy decoding parity.*
 >
 > *To maintain scientific rigor, I executed structured ablation studies: varying depth from 2 to 6 layers, testing positional encoding removal, and isolating head counts under strict seed-locked fairness protocols.*
 >
@@ -2321,7 +2398,7 @@ Ye wo questions hain jo ek senior SDE ya general panelist puchega jo hardcore ML
 - **Answer**: "KV-cache implementation ke waqt causal attention mask slicing aur positional embedding indexing ka off-by-one bug. Prefill phase me context length $T_p$ thi, lekin step 2 par Query ka length 1 tha jabki positional embedding index 0 pass ho raha tha instead of $T_p$. Iski wajah se generation me tokens randomly scramble ho rahe the. Maine tensor shape assertions aur intermediate attention heatmaps visualize karke index mapping fix ki."
 
 #### 9. "What was your deployment strategy for the free tier constraints?"
-- **Answer**: "Maine decoupled architecture use kiya: static React frontend ko Vercel CDN par host kiya for zero-latency UI rendering, aur FastAPI inference backend ko containerized Hugging Face Spaces free CPU tier par deploy kiya. Inactivity spin-down handle karne ke liye frontend me page load par proactive `/health` ping add kiya aur clear cold-start notice provide kiya."
+- **Answer**: "Maine decoupled architecture use kiya: static React frontend ko Vercel CDN par host kiya for zero-latency UI rendering, aur FastAPI inference backend ko Hugging Face Spaces / Render free tier par deploy kiya. Inactivity spin-down handle karne ke liye frontend mount hote hi proactive `/health` ping bhejta hai aur clear cold-start notice provide karta hai."
 
 #### 10. "Agar tumhe kal 100x zyada data aur compute mil jaye, toh tum architecture me pehla kya badlaav karoge?"
 - **Answer**: "Pehla architectural upgrade hoga: Learned Positional Encodings ko **Rotary Positional Embeddings (RoPE)** se replace karna taaki context length dynamically extrapolate ho sake. Dusra upgrade hoga **FlashAttention-2** kernel integration memory bandwidth efficiency ke liye, aur teesra hoga **Grouped-Query Attention (GQA)** implement karna taaki KV-cache memory bandwidth 4x drop ho sake."
@@ -2339,21 +2416,21 @@ Placement me honesty aur intellectual humility sabse bada green flag hota hai. A
 
 ## 14. RESUME BULLET OPTIONS (WITH PLACEHOLDERS)
 
-Tumhare resume me numbers aur impact bolte hain. Apne measured metrics ko exact placeholders `[X, Y, Z]` me fill karna. **Kabhi fake numbers mat likhna.**
+Tumhare resume me numbers aur impact bolte hain. Apne measured metrics ko exact placeholders `[X, Y, Z]` me fill karna. **Kabhi fake numbers ya unbuilt features mat likhna.**
 
 ### Option 1: Architecture & Systems Engineering Focus
 > • **Built AksharGPT**, a **[X]M-parameter** decoder-only Transformer from scratch in PyTorch for Hindi text generation, incorporating Pre-LayerNorm residual blocks and multi-head causal attention.  
-> • Optimized autoregressive decoding by developing an in-memory **Key-Value Cache (KV-Cache)**, reducing inference time complexity from $\mathcal{O}(N^2)$ to $\mathcal{O}(N)$ and boosting throughput by **[Y]x** to **[Z] tokens/sec** with verified `torch.allclose` numerical parity.  
+> • Optimized autoregressive decoding by implementing an in-memory **Key-Value Cache (KV-Cache)**, reducing per-token decoding attention cost from $\mathcal{O}(T^2)$ to $\mathcal{O}(T)$ and cumulative generation attention from $\mathcal{O}(N^3)$ to $\mathcal{O}(N^2)$, achieving a **[Y]x** measured throughput speedup to **[Z] tokens/sec** with verified `torch.allclose` ($10^{-4}$) numerical parity.  
 > • Deployed end-to-end full-stack pipeline serving streaming completions via **FastAPI (Server-Sent Events)** and **React TypeScript**, backed by an automated `pytest` causality validation suite.
 
 ### Option 2: NLP, Tokenization & Empirical Rigor Focus
 > • Engineered a standalone **Byte-Pair Encoding (BPE)** subword tokenizer from scratch on raw UTF-8 byte streams, handling Devanagari Unicode NFC normalization and achieving a **[X]x** compression ratio over character baselines.  
 > • Derived and evaluated **Bits-Per-Character (BPC)** metric (**[BPC_score] bits/char**) across validation splits, rigorously validating performance gains over character models independent of vocabulary shift.  
-> • Conducted systematic ablation studies across model depth (2/4/6 layers), head allocations, and positional encodings, establishing compute-optimal hyperparameters under seed-locked protocols.
+> • Conducted systematic ablation studies across model depth (2/4/6 layers), head allocations, and positional encodings under seed-locked protocols, empirically evaluating parameter-loss trade-offs to identify stable architectural configurations for small-scale Hindi corpora.
 
 ### Option 3: Full-Stack Production ML Focus
 > • Developed and open-sourced **AksharGPT**, an end-to-end Hindi language model featuring custom AdamW optimization, cosine learning rate schedules, and gradient clipping.  
-> • Designed low-latency asynchronous inference microservice using **FastAPI** and **Server-Sent Events (SSE)**, containerized on cloud infrastructure with zero-downtime health probing.  
+> • Engineered asynchronous inference API using **FastAPI** and **Server-Sent Events (SSE)** to stream generated tokens in real time, deploying on cloud free-tier with client-side pre-warm health checks to mitigate container cold-start latency.  
 > • Built interactive **React + Vite** frontend with dynamic parameter tuning (Temperature, Top-K), delivering real-time typewriter token streaming and comprehensive unit test coverage.
 
 ---
@@ -2396,31 +2473,33 @@ Jab koi recruiter tumhare GitHub repo par land karega, toh ye structured format 
 flowchart LR
     A["Raw Prompt"] --> B["BPE Tokenizer"]
     B --> C["AksharGPT (KV-Cached)"]
-    C --> D["FastAPI SSE Streamer"]
     D --> E["React UI Typewriter"]
+    C --> D["FastAPI SSE Streamer"]
 ```
 
 ---
 
 ## 🔬 Benchmark & Ablation Results
+*(All metrics below to be measured empirically on your local machine)*
 
 ### 1. KV-Cache Latency Acceleration
-| Generation Method | Per-Token Complexity | Tokens / Sec (CPU) | Tokens / Sec (T4 GPU) | Speedup |
+| Generation Method | Per-Token Attention | Cumulative Attention ($N$ tokens) | Tokens / Sec (RTX 4050 / CPU) | Speedup |
 | :--- | :---: | :---: | :---: | :---: |
-| **Naive Forward** | $\mathcal{O}(T^2)$ | *[to be measured]* | *[to be measured]* | 1.0x |
-| **KV-Cache Forward** | $\mathcal{O}(T)$ | *[to be measured]* | *[to be measured]* | **[Speedup]x** |
+| **Naive Forward** | $\mathcal{O}(T^2)$ | $\mathcal{O}(N^3)$ | *[to be measured]* | 1.0x |
+| **KV-Cache Forward** | $\mathcal{O}(T)$ | $\mathcal{O}(N^2)$ | *[to be measured]* | **[Speedup]x** |
 
 ### 2. Tokenizer Compression & Bits-Per-Character (BPC)
 | Tokenizer Type | Vocab Size | Sequence Length (1k chars) | Cross-Entropy Loss | Bits-Per-Character |
 | :--- | :---: | :---: | :---: | :---: |
-| **Character-Level** | ~100 | 1000 tokens | *[to be measured]* | *[to be measured]* |
-| **Custom BPE** | ~1024 | ~400 tokens | *[to be measured]* | **[to be measured]** |
+| **Character-Level** | ~100–120 | 1000 tokens | *[to be measured]* | *[to be measured]* |
+| **Custom BPE** | ~1024–2048 | *[to be measured]* tokens | *[to be measured]* | **[to be measured]** |
 
 ---
 
 ## 📚 Dataset Provenance & Ethics
-- **Source**: 100% Public Domain Hindi literature from **Hindi Wikisource** and classical authors (Munshi Premchand, Kabir, Tulsidas).
-- **Ethics**: Zero copyrighted song lyrics, proprietary texts, or unlicensed web crawls.
+- **Classical Literature**: Works of Munshi Premchand (d. 1936), Kabir, and Tulsidas are in the **Public Domain** under the Indian Copyright Act (author death > 60 years).
+- **Open-Access Texts**: Additional classical and encyclopedic texts sourced from **Hindi Wikisource & Hindi Wikipedia**, licensed under **Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)** with proper attribution.
+- **Ethics**: Zero copyrighted song lyrics, commercial books, or proprietary crawled texts.
 - **Normalization**: Unicode NFC normalization applied to resolve Devanagari combining matra and nukta grapheme variations.
 
 ---
@@ -2500,12 +2579,12 @@ Jab tak is checklist ka har ek box green check nahi ho jata, tumhara project com
 - [ ] **Training Optimization**: AdamW with decoupled weight decay (2D weights only), Cosine LR schedule with warmup, and gradient norm clipping.
 - [ ] **Sampling Controls**: Autoregressive decoding implemented with both Temperature and Top-K filtering.
 - [ ] **Scientific Evaluation**: Validation Perplexity ($e^{\mathcal{L}}$) and Bits-Per-Character (BPC) calculated and recorded.
-- [ ] **KV-Cache Optimization**: Key-Value Cache implemented with $\mathcal{O}(N)$ complexity, speedup benchmarked, and numerical parity validated via `torch.allclose`.
+- [ ] **KV-Cache Optimization**: Key-Value Cache implemented with per-token decoding attention cost reduced from $\mathcal{O}(T^2)$ to $\mathcal{O}(T)$, measured latency speedup recorded, and numerical parity validated via `torch.allclose`.
 - [ ] **Ablation Matrix**: Depth, Heads, and Positional Encodings ablated with seed-locked reproducibility and documented in a structured table.
 - [ ] **FastAPI Backend**: Lifespan singleton model loader, Pydantic v2 schemas, CORS middleware, and Server-Sent Events (SSE) streaming route functioning.
 - [ ] **React Frontend**: Vite + TypeScript UI rendering live typewriter token streams with responsive sliders and cold-start alerts.
 - [ ] **PyTest Suite**: All 4 automated test files (`test_shapes.py`, `test_causal_mask.py`, `test_kv_cache.py`, `test_api.py`) passing with zero failures.
-- [ ] **Public README**: High-impact documentation with architecture diagrams, real benchmark numbers, and ethical dataset disclosures.
+- [ ] **Public README**: High-impact documentation with architecture diagrams, real measured benchmark numbers, and ethical dataset disclosures.
 - [ ] **Interview Readiness**: 5-minute technical pitch rehearsed and delivered smoothly; top 20 questions mastered without notes.
 
 
