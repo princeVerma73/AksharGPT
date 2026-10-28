@@ -66,11 +66,17 @@ $$\text{Tokens} \approx 20 \times \text{Parameters}$$
   Isliye agar tumhara cleaned Hindi corpus **1MB se 5MB** ka hai:
   $$1\text{ MB} \approx 1,000,000 \text{ bytes} \div 3 \approx \mathbf{3.3 \text{ lakh characters}}$$
   $$5\text{ MB} \approx 5,000,000 \text{ bytes} \div 3 \approx \mathbf{16.7 \text{ lakh characters}}$$
-  *(Agar text me spaces aur ASCII punctuation mixed hain toh character count thoda zyada hoga, to be measured on your raw file).*
+  - **Empirical Corpus Measurement (`data/raw/hiwiki_sample.jsonl`)**:
+    - Raw file size: **15.57 MB** (1,742 articles)
+    - Total characters: **6,024,441 characters (~6.02M)**
+    - Total words (whitespace): **1,092,668 words (~1.09M words)**
+    - Cleaned words (excl. standalone punct): **1,082,578 words**
+    - Unique word vocabulary: **92,045 words**
+    - Average word length: **~5.51 characters/word**
 - Agar tumhare paas sirf 1MB–2MB text (~3.3 lakh se 7 lakh characters) hai aur tumne **20M parameter** ka model instantiate kar diya, toh model 30-40 epochs me poori training file ko verbatim memorize (overfit) kar lega. Validation loss skyrocket karegi aur validation perplexity explode ho jayegi.
 - **Model sizing strict guideline**:
   - **Dataset < 2MB text**: Model size 1M se 2.5M parameters ke beech restrict karo (e.g., $d_{\text{model}}=192, \text{layers}=3, \text{heads}=3$).
-  - **Dataset 5MB–20MB text**: Model size 5M se 10M parameters tak stretch kar sakte ho (e.g., $d_{\text{model}}=384, \text{layers}=6, \text{heads}=6$).
+  - **Dataset 5MB–20MB text** (Hamara corpus: ~15.5MB / 6.02M chars): Model size **3M se 8M parameters** ke liye optimal hai (e.g., $d_{\text{model}}=384, \text{layers}=6, \text{heads}=6$).
   - *Har ek throughput aur convergence speed ko hum "to be measured on your hardware" treat karenge.*
 
 #### Time & Compute Budget
