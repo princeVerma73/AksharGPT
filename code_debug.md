@@ -632,3 +632,332 @@ tests/test_tokenizer.py .....                                    [100%]
 ============================== 5 passed in 0.08s ==============================
 ```
 - Status: **Day 1 100% COMPLETE & VERIFIED**
+
+---
+
+### 7.5 Architectural Deep-Dive: Tokenization Strategy & Tensor Dimension Mechanics
+
+#### 1. Level of Split Comparison
+| Strategy | How it Splits | Vocab Size ($V$) | Embedding Table ($V \times 384$) | Hindi OOV Handling |
+| :--- | :--- | :---: | :---: | :--- |
+| **Word-Level** | Whitespace (`text.split()`) | 92,045 words | 35.3M params (~140MB) | ❌ High failure on inflections (`'भारतीय'`, `'भारतीयता'`). |
+| **Character-Level (Day 1)** | Unicode graphemes | **803 tokens** | **308k params (<0.3MB)** | ✅ Zero OOV for any Devanagari word. |
+| **Subword BPE (Day 8)** | Frequent byte-pair merges | ~4,000–32,000 | ~1.5M–12M params | ✅ Balances sequence length and vocab breadth. |
+| **Byte-Level** | Raw UTF-8 bytes | 256 bytes | ~98k params | ✅ Universal support for all scripts/emojis. |
+
+#### 2. The "Dimension" Question: Does Tokenization Have Hidden Dimensions?
+- **No.** The tokenizer operates strictly in the integer space:
+  - Input: Raw text string (e.g. `"भारत"`).
+  - Output: 1D array of 64-bit integer IDs: `[14, 25, 42, 19]`.
+  - In PyTorch, a batch of token sequences has shape **$(B, T)$** where each element is a scalar `torch.long`. There is NO channel / hidden feature dimension at this stage.
+- **Where the Dimension Arrives**:
+  - The hidden dimension $C = d_{\text{model}} = 384$ is introduced exclusively inside PyTorch's **Embedding Layer** (`nn.Embedding(V, C)`).
+  - The layer acts as a weight matrix $W_e \in \mathbb{R}^{V \times C}$.
+  - The integer tensor $(B, T)$ indexes into the rows of $W_e$, outputting a floating-point representation tensor of shape **$(B, T, C)$**.
+
+```
+Tensor Evolution Pipeline:
+  Raw String: "भारत"
+      ↓ (Tokenizer: char_to_id)
+  Token IDs: (B, T)               [Type: torch.long, Scalar integers, NO hidden dimension]
+      ↓ (Embedding Layer: nn.Embedding(803, 384))
+  Dense Vectors: (B, T, C)        [Type: torch.float32/bfloat16, C = 384 hidden dimensions]
+      ↓ (Transformer Blocks: Attention + MLP)
+  Contextualized: (B, T, C)       [Type: torch.float32/bfloat16]
+      ↓ (LM Head: Linear(384, 803))
+  Logits: (B, T, V)               [Type: torch.float32, V = 803 vocabulary logits]
+```
+
+---
+
+### 7.6 `vocab.json` Anatomy & The 3% Code-Mixing Gradient Dynamics
+
+#### 1. Structure of `data/tokenized/vocab.json` (1,614 lines)
+- **Lines 4–808 (`"vocab": [...]`)**: An ordered list of length 803. In JSON arrays, list index position $i$ implicitly defines the token ID ($i=0 \to \text{<pad>}, i=1 \to \text{<unk>}, i=2 \to \text{\\n}, i=3 \to \text{' '}$).
+- **Lines 809–1613 (`"char_to_id": {...}`)**: The explicit dictionary mapping character strings to integer IDs for $O(1)$ encoding lookups.
+
+#### 2. The 3% English Code-Mixing Reality (Mathematical Analysis)
+- **Volume Distribution**:
+  - Pure Devanagari + Halant + Matras: **74.84%**
+  - Whitespace (`' '`, `\n`): **18.92%**
+  - English ASCII (`a-z`, `A-Z`): **2.99%** (~180k characters across 1,742 articles)
+  - Arabic Digits (`0-9`): **1.23%**
+  - Punctuation / Parenthetical foreign scripts: **2.02%**
+- **Can the Model Generate Coherent English?**:
+  - **No.** Cross-entropy loss $\mathcal{L} = -\sum \log P(x_t \mid x_{<t})$ is overwhelmingly dominated by Hindi characters and spaces (93.8% of gradient updates). With only ~180k English characters, the parameter weights cannot learn English grammar or sentence formation.
+- **Why English Must Be Retained**:
+  - When an encyclopedic sentence contains a parenthetical term like `("सुरक्षित क्षेत्र", English: batsmen's grounds)`, stripping English forces 25 consecutive `<unk>` tokens (`<unk><unk><unk>...`). This disrupts causal attention key-query dot products and corrupts the representations of subsequent Hindi tokens.
+  - Retaining Latin characters preserves the natural grammatical flow of code-mixed modern Hindi at a negligible memory cost (<0.3MB VRAM).
+
+---
+
+## 8. Day 2: Autoregressive Batching, Tensor Invariants & Bigram Baseline
+
+### 8.1 Tensor Shapes & Invariants Blueprint
+```
+Dataset Text:
+  train.txt (4,592,541 chars) -> train_data: torch.Tensor(shape=(4592541,), dtype=torch.long)
+  val.txt   (535,195 chars)   -> val_data:   torch.Tensor(shape=(535195,),  dtype=torch.long)
+       ↓
+Batching Engine: get_batch(split, batch_size=B, block_size=T)
+  Input Tensor X:  shape=(B, T), dtype=torch.long
+  Target Tensor Y: shape=(B, T), dtype=torch.long
+  Invariant: Y[b, t] == X[b, t + 1] (Exact 1-step right-shift)
+       ↓
+Bigram Language Model:
+  Input X: (B, T) -> nn.Embedding(V, V) -> Logits: (B, T, V)
+  Reshape for Cross-Entropy:
+    Logits: (B * T, V)
+    Targets: (B * T)
+  Loss: scalar float tensor
+```
+
+### 8.2 Autoregressive Context Window Shifting ($x_t \to y_t = x_{t+1}$)
+
+#### Mathematical Formulation:
+Given 1D array of token IDs $\mathbf{D} = [d_0, d_1, d_2, \dots, d_{N-1}]$:
+For batch index $b \in \{0, \dots, B-1\}$, sample uniform starting index:
+$$i_b \sim \text{Uniform}(0, N - T - 1)$$
+
+Input slice:
+$$x[b] = \mathbf{D}[i_b : i_b + T]$$
+
+Target slice:
+$$y[b] = \mathbf{D}[i_b + 1 : i_b + T + 1]$$
+
+#### Concrete Simulation Trace ($B=1, T=4$):
+```
+Slice from corpus: "भारत " (Tokens: [14, 25, 42, 19, 3])
+  Input  X: [14, 25, 42, 19]  ->  ['भ', 'ा', 'र', 'त']
+  Target Y: [25, 42, 19, 3]   ->  ['ा', 'र', 'त', ' ']
+
+Parallel Training Steps Evaluated in 1 Forward Pass:
+  Step 0: Context ['भ']           -> Target 'ा'
+  Step 1: Context ['भ', 'ा']      -> Target 'र'
+  Step 2: Context ['भ', 'ा', 'र'] -> Target 'त'
+  Step 3: Context ['भ', 'ा', 'र', 'त'] -> Target ' '
+```
+
+### 8.3 Mathematical Derivation of Random Guess Loss: $\mathcal{L}_{\text{init}} = \ln(V)$
+1. Let vocabulary size be $V = 803$.
+2. At initialization ($t=0$), the weight matrix $W_{\text{embed}} \sim \mathcal{N}(0, 1)$ or similar zero-mean distribution.
+3. The unnormalized logit scores $z_v \approx 0$ for all $v \in \{1, \dots, V\}$.
+4. The softmax predicted probability for the ground-truth target token $y$:
+   $$P(y) = \frac{e^{z_y}}{\sum_{j=1}^{V} e^{z_j}} \approx \frac{1}{V}$$
+5. The categorical cross-entropy loss:
+   $$\mathcal{L} = -\ln P(y) = -\ln\left(\frac{1}{V}\right) = \ln(V)$$
+6. With $V = 803$:
+   $$\mathcal{L}_{\text{init}} = \ln(803) \approx \mathbf{6.688}$$
+7. **Verification Criterion**: If initial model loss is $\approx 6.69$, weight initialization is mathematically certified. If loss is drastically different (e.g., $15.0$ or $0.05$), there is an initialization explosion or label leakage bug.
+
+### 8.4 Baseline vs Transformer Ablation Progression
+| Model Stage | Architectural Scope | Context Window | Target Validation Loss | Expected Perplexity |
+| :--- | :--- | :---: | :---: | :---: |
+| **Random Baseline** | Untrained Uniform | 0 tokens | **$\approx 6.69$** | $\approx 803$ |
+| **Bigram Model (Day 2)** | 1st-order Markov (`Embedding(V, V)`) | 1 token | **$\approx 4.50$** | $\approx 90$ |
+| **Single Head Attention (Day 3)** | Scaled Dot-Product Attention | 64 tokens | **$\approx 3.20$** | $\approx 24$ |
+| **Full AksharGPT (Day 6)** | 6-Layer Multi-Head Transformer | 128 tokens | **$\approx 1.80 - 2.20$** | **$\approx 6 - 9$** |
+
+---
+
+### 8.5 Line-by-Line Code Breakdown & Dry Runs ("Kaise aur Kyun")
+
+#### 1. Dataloader & Batch Generator (`data.py`)
+```python
+def get_batch(data: torch.Tensor, batch_size: int, block_size: int, device: str = "cpu"):
+    # Line 1: Calculate max valid starting index so that slice never exceeds tensor length
+    max_idx = len(data) - block_size
+    
+    # Line 2: Uniformly sample B random starting indices
+    ix = torch.randint(high=max_idx, size=(batch_size,))
+    
+    # Line 3: Slice inputs X (starts at i, ends at i + block_size)
+    x = torch.stack([data[i : i + block_size] for i in ix])
+    
+    # Line 4: Slice targets Y (starts at i + 1, ends at i + block_size + 1)
+    y = torch.stack([data[i + 1 : i + block_size + 1] for i in ix])
+    
+    # Line 5: Transfer tensors to target device (CPU or CUDA VRAM)
+    return x.to(device), y.to(device)
+```
+
+##### Dry Run Simulation ($B=2, T=4$, Corpus Length $N=100$):
+- **Inputs**: `len(data) = 100`, `batch_size = 2`, `block_size = 4`.
+- `max_idx = 100 - 4 = 96`.
+- `ix = torch.tensor([12, 45])` (sampled uniformly between 0 and 95).
+- Sequence 0:
+  - `x[0] = data[12 : 16]` $\to$ `[data[12], data[13], data[14], data[15]]`
+  - `y[0] = data[13 : 17]` $\to$ `[data[13], data[14], data[15], data[16]]`
+- Sequence 1:
+  - `x[1] = data[45 : 49]` $\to$ `[data[45], data[46], data[47], data[48]]`
+  - `y[1] = data[46 : 50]` $\to$ `[data[46], data[47], data[48], data[49]]`
+- **Output Tensor Shapes**:
+  - `x.shape = torch.Size([2, 4])`
+  - `y.shape = torch.Size([2, 4])`
+- **Right-Shift Invariant Check**:
+  - `x[:, 1:] = [[data[13], data[14], data[15]], [data[46], data[47], data[48]]]`
+  - `y[:, :-1] = [[data[13], data[14], data[15]], [data[46], data[47], data[48]]]`
+  - `assert (x[:, 1:] == y[:, :-1]).all()` holds with 100% mathematical certainty.
+
+---
+
+#### 2. Bigram Language Model Architecture (`BigramLanguageModel`)
+```python
+class BigramLanguageModel(nn.Module):
+    def __init__(self, vocab_size: int):
+        super().__init__()
+        # Lookup table: maps token ID directly to logit scores for next token
+        self.token_embedding_table = nn.Embedding(vocab_size, vocab_size)
+
+    def forward(self, idx: torch.Tensor, targets: torch.Tensor = None):
+        # Lookup logits directly from embedding table: shape (B, T, C) where C = vocab_size
+        logits = self.token_embedding_table(idx)
+
+        if targets is None:
+            loss = None
+        else:
+            # Reshape tensors for PyTorch cross-entropy
+            B, T, C = logits.shape
+            logits_flat = logits.view(B * T, C)
+            targets_flat = targets.view(B * T)
+            loss = F.cross_entropy(logits_flat, targets_flat)
+
+        return logits, loss
+```
+
+##### Why `nn.Embedding(vocab_size, vocab_size)` instead of a Hidden Layer?
+- In a Bigram model, the probability of the next token depends *only* on the current token ID ($x_t$).
+- There are no hidden transformations or multi-head projections.
+- Token ID $k \in \{0, \dots, 802\}$ indexes row $k$ of the embedding matrix. Row $k$ contains exactly 803 raw logit scores representing the affinity of token $k$ transitioning to each token in the vocabulary.
+
+##### Why Reshape `logits.view(B * T, C)` and `targets.view(B * T)`?
+- `logits` out of embedding has shape $(B, T, C) = (4, 8, 803)$ (3D tensor).
+- `targets` has shape $(B, T) = (4, 8)$ (2D tensor).
+- PyTorch's `F.cross_entropy(input, target)` strictly expects:
+  - `input`: 2D tensor of shape $(N, C)$ where $N$ is total batch elements and $C$ is number of classes.
+  - `target`: 1D tensor of shape $(N)$ containing class integer IDs.
+- By flattening $B \times T = 4 \times 8 = 32$, we treat all 32 prefix predictions across the batch as independent classification examples in a single vector operation:
+  - `logits_flat`: $(32, 803)$
+  - `targets_flat`: $(32)$
+  - `loss`: Scalar floating-point loss.
+
+---
+
+#### 3. Autoregressive Generation Loop (`generate`)
+```python
+def generate(self, idx: torch.Tensor, max_new_tokens: int):
+    for _ in range(max_new_tokens):
+        # Line 1: Forward pass to get logits for current sequence
+        logits, _ = self(idx)
+        
+        # Line 2: Focus strictly on the last time step
+        logits_last = logits[:, -1, :]  # Shape: (B, C)
+        
+        # Line 3: Apply softmax to obtain normalized probability distribution
+        probs = F.softmax(logits_last, dim=-1)  # Shape: (B, C), sums to 1.0
+        
+        # Line 4: Sample next token index from multinomial distribution
+        idx_next = torch.multinomial(probs, num_samples=1)  # Shape: (B, 1)
+        
+        # Line 5: Concatenate newly sampled token to sequence
+        idx = torch.cat((idx, idx_next), dim=1)  # Shape: (B, T + 1)
+        
+    return idx
+```
+
+##### Dry Run of Sampling Step:
+1. `idx` has shape $(1, 5)$ (e.g. prompt is `"भारत"`).
+2. Model forward pass yields `logits` of shape $(1, 5, 803)$.
+3. Slicing `logits[:, -1, :]` extracts the logits for the 5th character (`'त'`), yielding shape $(1, 803)$.
+4. `F.softmax` turns 803 unnormalized real numbers into probabilities $\in [0, 1]$ summing to 1.
+5. `torch.multinomial(probs, num_samples=1)` samples a token ID according to its probability:
+   - Why not `torch.argmax`? `argmax` is greedy and deterministic, leading to repetitive loops (e.g. `'का का का का'`). `multinomial` samples stochastically, allowing natural diversity.
+6. `torch.cat((idx, idx_next), dim=1)` produces a new tensor of shape $(1, 6)$.
+7. The loop repeats for `max_new_tokens` iterations.
+
+---
+
+#### 4. Loss Estimation Helper (`estimate_loss`)
+```python
+@torch.no_grad()
+def estimate_loss(model, eval_iters=50):
+    out = {}
+    model.eval()
+    for split in ['train', 'val']:
+        losses = torch.zeros(eval_iters)
+        for k in range(eval_iters):
+            X, Y = get_batch_split(split, train_data, val_data, batch_size=4, block_size=8)
+            _, loss = model(X, Y)
+            losses[k] = loss.item()
+        out[split] = losses.mean().item()
+    model.train()
+    return out
+```
+
+##### Why `@torch.no_grad()` and `model.eval()`?
+- `@torch.no_grad()`: Disables the PyTorch autograd engine. No computational graph is created in VRAM, eliminating memory footprint and accelerating inference speed by $>3\times$.
+- `model.eval()`: Puts layers like Dropout and LayerNorm into inference mode (deterministic behavior).
+- `losses.mean().item()`: A single batch loss is noisy due to random sampling. Averaging across 50 independent batches yields a statistically robust, low-variance metric.
+- `model.train()`: Re-enables gradient computation before the training loop resumes.
+
+---
+
+#### 5. Checkpointing & Optimization Engine
+```python
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
+
+# Save best validation model
+if losses['val'] < best_val_loss:
+    best_val_loss = losses['val']
+    torch.save({
+        'step': step,
+        'model_state_dict': model.state_dict(),
+        'optimizer_state_dict': optimizer.state_dict(),
+        'best_val_loss': best_val_loss,
+    }, 'checkpoints/bigram_best.pt')
+
+# Gradient update step
+xb, yb = get_batch_split('train', ...)
+logits, loss = model(xb, yb)
+
+optimizer.zero_grad(set_to_none=True)
+loss.backward()
+optimizer.step()
+```
+
+##### Why `set_to_none=True`?
+- Traditional `optimizer.zero_grad()` writes floating-point zeros (`0.0`) into memory buffers for every parameter gradient.
+- `set_to_none=True` deallocates the gradient tensor memory entirely until the next `loss.backward()`, reducing GPU VRAM memory fragmentation and yielding a ~5% speedup.
+
+---
+
+### 8.6 Day 2 Step 5 Production Verification & Test Suite
+
+#### 1. Automated Batching Test Suite (`tests/test_batching.py`)
+```
+============================= test session starts =============================
+platform win32 -- Python 3.12.0, pytest-9.1.1, pluggy-1.7.0
+rootdir: C:\INTERNSHIP\AksharGPT
+
+tests/test_batching.py::test_corpus_tensors_shapes_and_types PASSED      [ 16%]
+tests/test_batching.py::test_batch_dimensions PASSED                     [ 33%]
+tests/test_batching.py::test_autoregressive_shift_invariant PASSED       [ 50%]
+tests/test_batching.py::test_split_wrapper PASSED                        [ 66%]
+tests/test_batching.py::test_block_size_boundary_error PASSED            [ 83%]
+tests/test_batching.py::test_device_placement PASSED                     [100%]
+
+============================= 6 passed in 15.27s ==============================
+```
+
+#### 2. Full Regression Suite (Tokenizer + Dataloader)
+```
+tests/test_batching.py ......                                            [ 54%]
+tests/test_tokenizer.py .....                                            [100%]
+
+============================= 11 passed in 18.61s =============================
+```
+
+- Status: **Day 2 100% COMPLETE & VERIFIED (0 Failures, 100% Green)**
+- Next Milestone: **DAY 3: Single Self-Attention Head (Query, Key, Value Projections, Causal Masking & Attention Weights)**
+
+
